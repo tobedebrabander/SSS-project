@@ -16,23 +16,29 @@ def instrument(code: bytes) -> bytes:
         rw.insert(0, '#include "guard.h"\n')
 
     # --- Rewriter 2: wrap indirect calls ---
-    # TODO
-    print(src.calls(), file=sys.stderr)
+    for call in src.calls():
+        if call.is_indirect:
+            rw.insert(call.callee_start,"GUARD_ICALL(")
+            rw.insert(call.callee_end,")")
 
-    # --- Rewriter 3: shadow stack ---
-    # TODO
-    print(src.functions(), file=sys.stderr)
-
-    # --- Rewriter 1: registration + seal ---
+    # --- Rewriter 3: shadow stack
     for func in src.functions():
-        # TODO: To help you, we already give some sample code you can get inspiration off.
-        #       For more info, refer to the heading of the guardlib.py code to see the API docs for the functions you can use.
-        # if func.is_main:
-        #     rw.insert(func.body_open, " /* in main */")
-        # else:
-        #     rw.insert(func.body_open, " /* not in main */")
         if func.is_main:
-            rw.insert(func.body_open, "\n   guard_seal();")
+            rw.insert(func.body_open, "\n   GUARD_ENTER();\n    guard_seal();")
+        else:
+            rw.insert(func.body_open,"\n    GUARD_ENTER();")
+
+
+        for ret in src.returns_in(func):
+            if ret.has_value:
+                rw.replace(ret.start,ret.value_start,"GUARD_RETURN(")
+                rw.replace(ret.value_end,ret.end,");")
+            else:
+                rw.replace(ret.start,ret.end,"GUARD_RETURN_VOID();")
+        if func.is_void and func.falls_off_end:
+            rw.insert(func.body_close, "\n  GUARD_RETURN_VOID();\n")
+
+    
 
     taken = src.address_taken_functions()
     if taken:

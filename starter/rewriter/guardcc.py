@@ -5,7 +5,6 @@ import sys
 
 from guardlib import Source, Rewrite
 
-#test branch
 # --- CHANGE CODE HERE ---
 def instrument(code: bytes) -> bytes:
     src = Source(code)
@@ -21,8 +20,17 @@ def instrument(code: bytes) -> bytes:
             rw.insert(call.callee_start,"GUARD_ICALL(")
             rw.insert(call.callee_end,")")
 
+    # --- Part 3: setjmp/longjmp must keep the shadow stack in step ---
+    jumps = {"setjmp": "GUARD_SETJMP", "_setjmp": "GUARD_SETJMP",
+             "longjmp": "GUARD_LONGJMP", "_longjmp": "GUARD_LONGJMP"}
+    for call in src.calls():
+        if not call.is_indirect and call.callee_text in jumps:
+            rw.replace(call.callee_start, call.callee_end, jumps[call.callee_text])
+
     # --- Rewriter 3: shadow stack
     for func in src.functions():
+        if func.is_naked:
+            continue  # no prologue: neither statements nor a return address check
         if func.is_main:
             rw.insert(func.body_open, "\n   GUARD_ENTER();\n    guard_seal();")
         else:
@@ -35,16 +43,18 @@ def instrument(code: bytes) -> bytes:
                 rw.replace(ret.value_end,ret.end,");")
             else:
                 rw.replace(ret.start,ret.end,"GUARD_RETURN_VOID();")
-        if func.is_void and func.falls_off_end:
-            rw.insert(func.body_close, "\n  GUARD_RETURN_VOID();\n")
-
-    
+        if func.falls_off_end:
+            # A non-void function may also reach its closing brace (main, or a
+            # caller that ignores the result): pop without adding a return.
+            end = "GUARD_RETURN_VOID();" if func.is_void else "GUARD_LEAVE();"
+            rw.insert(func.body_close, f"\n  {end}\n")
 
     taken = src.address_taken_functions()
     if taken:
         c="\n__attribute__((constructor)) static void __guard_register_functions(void) {\n"
         for name in taken:
-            c+=f"   guard_register((void *){name});\n"
+            register = "guard_register" if src.is_defined(name) else "guard_register_extern"
+            c+=f"   {register}((void *){name});\n"
         c+="}\n"
         rw.insert(len(code),c)
 

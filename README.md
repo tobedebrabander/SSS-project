@@ -17,6 +17,24 @@ make test   # run the test suite
 ```
 
 See [`starter/README.md`](starter/README.md) for details.
+
+### On macOS / Windows (or any non-Linux machine)
+
+Guard only builds on Linux (it needs ELF features such as `__executable_start`, `_etext` and
+`dl_iterate_phdr`). `starter/dev.sh` runs any command in an x86-64 Ubuntu container with gcc, gdb,
+valgrind and tree-sitter, with `starter/` mounted at `/work`. Only Docker Desktop is needed.
+
+```sh
+cd starter
+./dev.sh make test        # build and run the suite in Linux
+./dev.sh                  # interactive shell in the container
+./dev.sh --rebuild make   # rebuild the image first (after editing the Dockerfile)
+```
+
+The first run builds the image (a few minutes). On Apple Silicon the container is emulated, so it
+is fine for building and testing but too slow and noisy for the Part 4 timing measurements: run
+those on native x86-64 Linux.
+
 # Assignment From Ufora
 # Introduction
 

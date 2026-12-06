@@ -1,0 +1,3 @@
+#!/bin/sh
+# guardcc: drop-in compiler, e.g. ./guardcc -o prog a.c b.c
+exec python3 "$(dirname -- "$0")/rewriter/guardcc.py" "$@"

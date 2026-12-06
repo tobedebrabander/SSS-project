@@ -2,3 +2,7 @@ build/
 __pycache__/
 *.pyc
 *.o
+core
+*.core
+SSS-venv/
+*.guard.c

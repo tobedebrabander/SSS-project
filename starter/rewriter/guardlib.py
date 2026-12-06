@@ -24,6 +24,7 @@ The queries you will need:
     src.calls()                     -> list[Call]
     src.returns_in(func)            -> list[Return]
     src.address_taken_functions()   -> list[str]
+    src.is_defined(name)            -> bool
     src.has_include("guard.h")      -> bool
 
 A Func has:   .name, .body_open (offset just after '{'),
@@ -59,6 +60,7 @@ class Func:
     is_void: bool
     is_main: bool
     falls_off_end: bool  # True if control can run off the end (no final return)
+    is_naked: bool       # __attribute__((naked)): only asm is allowed inside
 
 
 @dataclass
@@ -171,6 +173,8 @@ class Source:
         self._code = code
         self._root = _PARSER.parse(code).root_node
         self._defined = self._collect_defined()
+        self._declared = self._collect_declared()
+        self._scopes = _ScopeTracker(self._code, self._root)
 
     # ---- includes -------------------------------------------------------
     def has_include(self, header: str) -> bool:
@@ -179,6 +183,22 @@ class Source:
         return needle_q in self._code or needle_a in self._code
 
     # ---- functions ------------------------------------------------------
+    def _collect_declared(self):
+        """Functions with a file-scope prototype."""
+        declared = set()
+        for n in _walk(self._root):
+            if n.type != "declaration" or _enclosing_scope(n) is not None:
+                continue
+            for d in n.children_by_field_name("declarator"):
+                if d.type != "init_declarator" and _declares_function(d):
+                    ident = _core_identifier(d)
+                    if ident is not None:
+                        declared.add(_text(self._code, ident))
+        return declared
+
+    def is_defined(self, name):
+        return name in self._defined
+
     def _collect_defined(self):
         defined = {}
         for n in _walk(self._root):
@@ -198,8 +218,15 @@ class Source:
             if body is None or body.type != "compound_statement":
                 continue
             ret_type = n.child_by_field_name("type")
+            top = n.child_by_field_name("declarator")
+            # "void *f()" has type "void" too, but its declarator is a pointer.
             is_void = ret_type is not None and \
-                _text(self._code, ret_type).strip() == "void"
+                _text(self._code, ret_type).strip() == "void" and \
+                top.type == "function_declarator" and \
+                top.child_by_field_name("declarator").type == "identifier"
+            is_naked = any(
+                c.type == "attribute_specifier" and "naked" in _text(self._code, c)
+                for c in n.children)
             stmts = [c for c in body.children
                      if c.is_named and c.type != "comment"]
             last = stmts[-1] if stmts else None
@@ -211,6 +238,7 @@ class Source:
                 is_void=is_void,
                 is_main=(name == "main"),
                 falls_off_end=falls,
+                is_naked=is_naked,
             ))
         return out
 
@@ -223,7 +251,6 @@ class Source:
         another call, or a plain identifier that is a variable/parameter in
         scope (a function pointer) rather than a declared function.
         """
-        var_scopes = _ScopeTracker(self._code, self._root, self._defined)
         out = []
         for n in _walk(self._root):
             if n.type != "call_expression":
@@ -231,9 +258,15 @@ class Source:
             fn = n.child_by_field_name("function")
             if fn is None:
                 continue
-            if fn.type == "identifier":
-                name = _text(self._code, fn)
-                indirect = var_scopes.is_variable_at(name, fn.start_byte)
+            inner = fn
+            while inner.type == "parenthesized_expression" and \
+                    inner.named_child_count == 1:
+                inner = inner.named_children[0]
+            if inner.type == "identifier":
+                # Also covers "(T)(x)": tree-sitter reads a cast to a typedef
+                # name as a call, but T is not a variable.
+                name = _text(self._code, inner)
+                indirect = self._scopes.is_variable_at(name, inner.start_byte)
             else:
                 indirect = True
             out.append(Call(
@@ -272,7 +305,7 @@ class Source:
 
     # ---- address-taken analysis ----------------------------------------
     def address_taken_functions(self):
-        """Names of defined functions whose address escapes.
+        """Names of defined or declared functions whose address escapes.
 
         A function's address is taken whenever its name appears anywhere
         other than as the callee of a direct call: in an assignment, an
@@ -284,8 +317,10 @@ class Source:
             if n.type != "identifier":
                 continue
             name = _text(self._code, n)
-            if name not in self._defined:
+            if name not in self._defined and name not in self._declared:
                 continue
+            if self._scopes.is_variable_at(name, n.start_byte):
+                continue  # a variable that shadows the function
             p = n.parent
             if p is not None and p.type == "call_expression":
                 callee = p.child_by_field_name("function")
@@ -294,9 +329,14 @@ class Source:
                 # would be False even for the very same node.
                 if callee is not None and callee.id == n.id:
                     continue  # direct call
-            if p is not None and (p.type == "function_declarator"
-                                  or p.type.endswith("declarator")):
-                continue  # its own definition/prototype
+            # Its own definition or prototype. In "fp = f" inside an
+            # init_declarator, f is the value, not the declared name.
+            if p is not None and p.type != "init_declarator" \
+                    and p.type.endswith("declarator"):
+                continue
+            if p is not None and any(
+                    d.id == n.id for d in p.children_by_field_name("declarator")):
+                continue
             taken.add(name)
         return sorted(taken)
 
@@ -304,57 +344,68 @@ class Source:
 # --------------------------------------------------------------------------
 # Scope tracking for the indirect-call decision (internal)
 # --------------------------------------------------------------------------
+def _enclosing_scope(node):
+    """The block or for statement a node is in; None for file scope."""
+    n = node.parent
+    while n is not None:
+        if n.type in ("compound_statement", "for_statement"):
+            return n
+        n = n.parent
+    return None
+
+
 class _ScopeTracker:
-    """Answers: at byte offset X, is `name` a variable/parameter in scope?
+    """Answers: at byte offset X, does `name` refer to a variable/parameter?
 
-    Built once per file. We record, for every variable/parameter declaration,
-    the byte range of the scope it belongs to; a name is a variable at X if any
-    such range contains X. Functions declared (not called) never count.
+    Built once per file. Every declaration of a variable, parameter or
+    function is recorded with the byte range in which it is visible: from its
+    declarator to the end of the innermost enclosing block. The declaration
+    that starts last among those covering X hides the others (shadowing).
     """
-    def __init__(self, code, root, defined):
-        self._spans = {}  # name -> list of (lo, hi) scope byte ranges
-        self._scan(code, root, defined)
+    def __init__(self, code, root):
+        self._spans = {}  # name -> list of (lo, hi, is_variable)
+        self._scan(code, root)
 
-    def _add(self, name, lo, hi):
-        if name:
-            self._spans.setdefault(name, []).append((lo, hi))
+    def _add(self, code, declarator, hi, is_variable, lo=None):
+        ident = _core_identifier(declarator)
+        if ident is not None:
+            lo = ident.end_byte if lo is None else lo
+            self._spans.setdefault(_text(code, ident), []).append(
+                (lo, hi, is_variable))
 
-    def _declared_names(self, code, decl):
-        names = []
-        for d in decl.children:
-            if d.type == "init_declarator":
-                names.append(_core_identifier(d.child_by_field_name("declarator")))
-            elif d.type.endswith("declarator"):
-                if not _declares_function(d):
-                    names.append(_core_identifier(d))
-        return [n for n in names if n is not None]
-
-    def _scan(self, code, root, defined):
-        # file-scope variables
-        for n in root.children:
-            if n.type == "declaration":
-                for ident in self._declared_names(code, n):
-                    self._add(_text(code, ident), root.start_byte, root.end_byte)
-        # per-function: parameters + locals, scoped to the function body
+    def _scan(self, code, root):
         for n in _walk(root):
-            if n.type == "function_definition":
+            if n.type == "declaration":
+                scope = _enclosing_scope(n)
+                hi = root.end_byte if scope is None else scope.end_byte
+                for d in n.children_by_field_name("declarator"):
+                    if d.type == "init_declarator":
+                        d = d.child_by_field_name("declarator")
+                    self._add(code, d, hi, not _declares_function(d))
+            elif n.type == "function_definition":
                 body = n.child_by_field_name("body")
-                if body is None:
+                top = n.child_by_field_name("declarator")
+                if body is None or top is None:
                     continue
-                lo, hi = body.start_byte, body.end_byte
-                d = n.child_by_field_name("declarator")
-                for p in _walk(d):
+                self._add(code, top, root.end_byte, False)
+                # The parameters belong to the function_declarator closest to
+                # the name (it differs if a function pointer is returned).
+                params, d = None, _func_declarator(n)
+                while d is not None and d.type != "identifier":
+                    if d.type == "function_declarator":
+                        params = d.child_by_field_name("parameters")
+                    d = d.child_by_field_name("declarator") or next(
+                        (c for c in d.named_children
+                         if c.type.endswith("declarator")
+                         or c.type == "identifier"), None)
+                for p in params.named_children if params is not None else []:
                     if p.type == "parameter_declaration":
-                        ident = _core_identifier(p.child_by_field_name("declarator"))
-                        if ident is not None:
-                            self._add(_text(code, ident), lo, hi)
-                for stmt in _walk(body):
-                    if stmt.type == "declaration":
-                        for ident in self._declared_names(code, stmt):
-                            self._add(_text(code, ident), lo, hi)
+                        decl = p.child_by_field_name("declarator")
+                        if decl is not None:
+                            self._add(code, decl, body.end_byte, True,
+                                      lo=body.start_byte)
 
     def is_variable_at(self, name, offset):
-        for lo, hi in self._spans.get(name, ()):
-            if lo <= offset < hi:
-                return True
-        return False
+        visible = [(lo, is_var) for lo, hi, is_var in self._spans.get(name, ())
+                   if lo <= offset < hi]
+        return max(visible)[1] if visible else False
